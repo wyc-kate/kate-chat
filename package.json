@@ -1,0 +1,22 @@
+{
+  "name": "kate-chat",
+  "version": "1.0.0",
+  "private": true,
+  "description": "一个可以直接运行的在线聊天软件：注册登录、添加好友、实时收发消息",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node server.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "express": "^4.19.2",
+    "qrcode": "^1.5.4",
+    "socket.io": "^4.7.5"
+  },
+  "devDependencies": {
+    "socket.io-client": "^4.8.4"
+  }
+}
