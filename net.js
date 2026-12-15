@@ -378,6 +378,12 @@
     if (!g || !g.id) return;
     var cur = findGroup(g.id);
     if (!cur) return;
+    if (g.members && g.members.indexOf(me.id) < 0) {
+      saveGroups(groups().filter(function (x) { return x.id !== g.id; }));
+      resubscribe();
+      emit('group:removed', { group: g });
+      return;
+    }
     upsertGroup(g);
     emit('group:updated', { group: findGroup(g.id) });
   }
@@ -490,9 +496,9 @@
       if (r.tries >= MAX_TRIES) { delete pending.reqs[id]; changed = true; continue; }
       if (r.at && now() - r.at < RESEND_MS) continue;
       // fr/ 与 gi/ 是每人固定订阅的通道，不需要对方先成为好友或已在线
-      if (r.kind !== 'gi' && r.kind !== 'req' && !isOnline(r.to)) continue;
+      if (r.kind !== 'gi' && r.kind !== 'gu' && r.kind !== 'req' && !isOnline(r.to)) continue;
       r.tries++; r.at = now();
-      var t = r.kind === 'gi' ? 'gi/' + r.to : 'fr/' + r.to;
+      var t = r.kind === 'gi' ? 'gi/' + r.to : (r.kind === 'gu' ? 'gu/' + r.to : 'fr/' + r.to);
       try { mq.publish(topic(t), JSON.stringify(r.payload), { qos: 1 }); } catch (e) {}
       changed = true;
     }
@@ -569,12 +575,31 @@
     return Promise.resolve({ ok: true, group: g });
   }
 
-  function broadcastGroup(g) {
-    if (!connected()) return;
-    g.members.forEach(function (uid) {
-      if (uid === me.id) return;
-      try { mq.publish(topic('gu/' + uid), JSON.stringify(g), { qos: 1 }); } catch (e) {}
+  function removeMember(gid, memberId) {
+    var g = findGroup(gid);
+    if (!g) return Promise.reject(new Error('群聊不存在'));
+    if (g.owner !== me.id) return Promise.reject(new Error('只有群主能移除成员'));
+    if (memberId === me.id) return Promise.reject(new Error('群主不能移除自己，请直接退出群聊'));
+    if (g.members.indexOf(memberId) < 0) return Promise.reject(new Error('这个人不在群里'));
+    g.members = g.members.filter(function (x) { return x !== memberId; });
+    upsertGroup(g);
+    queueGroupUpdate(g, [memberId]);
+    broadcastGroup(g);
+    return Promise.resolve({ ok: true, group: g });
+  }
+
+  function queueGroupUpdate(g, targets) {
+    (targets || []).forEach(function (uid) {
+      if (!uid || uid === me.id) return;
+      var id = 'gu_' + g.id + '_' + uid + '_' + randHex(3);
+      pending.reqs[id] = { kind: 'gu', to: uid, tries: 0, at: 0, payload: { id: g.id, name: g.name, owner: g.owner, members: g.members, color: g.color } };
     });
+    savePending();
+    flushPending();
+  }
+
+  function broadcastGroup(g) {
+    queueGroupUpdate(g, g.members);
   }
 
   function leaveGroup(gid) {
@@ -582,11 +607,7 @@
     if (!g) return Promise.reject(new Error('群聊不存在'));
     g.members = g.members.filter(function (x) { return x !== me.id; });
     saveGroups(groups().filter(function (x) { return x.id !== gid; }));
-    if (connected()) {
-      g.members.forEach(function (uid) {
-        try { mq.publish(topic('gu/' + uid), JSON.stringify({ id: gid, members: g.members, name: g.name, left: me.id }), { qos: 1 }); } catch (e) {}
-      });
-    }
+    queueGroupUpdate({ id: gid, name: g.name, owner: g.owner, members: g.members, color: g.color }, g.members);
     return Promise.resolve({ ok: true });
   }
 
@@ -753,6 +774,7 @@
     if (pathname === '/api/groups/rename') return renameGroup(body.gid, body.name);
     if (pathname === '/api/groups/invite') return inviteToGroup(body.gid, body.members);
     if (pathname === '/api/groups/leave') return leaveGroup(body.gid);
+    if (pathname === '/api/groups/remove') return removeMember(body.gid, body.memberId);
     if (pathname.indexOf('/api/messages/') === 0) {
       var peerId = decodeURIComponent(pathname.slice('/api/messages/'.length));
       var list = msgsOf(peerId);
@@ -803,7 +825,7 @@
       }
     };
     function fire(ev, data) { (handlers[ev] || []).forEach(function (fn) { try { fn(data); } catch (e) {} }); }
-    ['connect', 'disconnect', 'presence', 'presence:list', 'message:new', 'friend:request', 'friend:added', 'friend:rejected', 'typing', 'messages:read', 'group:added', 'group:updated'].forEach(function (ev) {
+    ['connect', 'disconnect', 'presence', 'presence:list', 'message:new', 'friend:request', 'friend:added', 'friend:rejected', 'typing', 'messages:read', 'group:added', 'group:updated', 'group:removed'].forEach(function (ev) {
       on(ev, function (data) { fire(ev, data); });
     });
 
