@@ -1,0 +1,14 @@
+# Render 部署清单：仓库里放了这个文件，Render 就能一键创建服务
+services:
+  - type: web
+    name: kate-chat
+    env: node
+    plan: free
+    buildCommand: npm install --omit=dev
+    startCommand: node server.js
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_VERSION
+        value: 20.11.0
+      - key: PUBLIC_URL
+        sync: false   # 部署完把 https://xxx.onrender.com 填进来
