@@ -426,6 +426,14 @@ function connectSocket() {
     toast(`你被拉进了群聊「${group.name}」`);
   });
 
+  socket.on('group:removed', ({ group }) => {
+    if (!group) return;
+    state.groups = state.groups.filter((x) => x.id !== group.id);
+    renderGroups();
+    if (state.currentPeerId === 'g:' + group.id) backToList();
+    toast(`你已被移出群聊「${group.name}」`);
+  });
+
   socket.on('group:updated', ({ group }) => {
     if (!group) return;
     upsertLocalGroup(group);
@@ -999,6 +1007,14 @@ function sendMessage(extra) {
     autoGrow();
   }
   els.sendBtn.disabled = true;
+
+  if (!isGroupPeer(peerId) && !state.online.has(peerId)) {
+    state.offlineTipFor = state.offlineTipFor || {};
+    if (!state.offlineTipFor[peerId]) {
+      state.offlineTipFor[peerId] = 1;
+      toast('对方现在不在线，消息会在其上线后补发');
+    }
+  }
 
   const payload = {
     to: peerId,
@@ -1618,16 +1634,53 @@ function openGroupSettings(gid) {
   editingGroupId = gid;
   $('groupSetName').value = g.name;
   const memberIds = g.members || [];
-  const members = state.friends.filter((f) => memberIds.indexOf(f.id) >= 0);
+  const selfCard = {
+    id: state.me.id,
+    username: state.me.username,
+    nickname: `${state.me.nickname || state.me.username}（我）`,
+    avatarColor: state.me.avatarColor,
+  };
+  const members = memberIds
+    .map((id) => (id === state.me.id ? selfCard : state.friends.find((f) => f.id === id)))
+    .filter(Boolean);
+  const iAmOwner = g.owner === state.me.id;
   $('groupMembers').innerHTML = members.length
     ? members
-        .map((f) => `<div class="pick-item"><span>${escapeHtml(f.nickname || f.username)}</span>
-          <span class="count" style="margin-left:auto;font-size:11.5px;color:#9aa2b4">${f.id === g.owner ? '群主' : '成员'}</span></div>`)
+        .map((f) => {
+          const canKick = iAmOwner && f.id !== g.owner;
+          return `<div class="pick-item" data-mid="${f.id}">
+            ${avatarHtml(f, { small: true })}
+            <span>${escapeHtml(f.nickname || f.username)}</span>
+            <span class="count" style="margin-left:auto;font-size:11.5px;color:#9aa2b4">${f.id === g.owner ? '群主' : '成员'}</span>
+            ${canKick ? `<button class="mini-btn ghost kick" data-kick="${f.id}" style="margin-left:8px;padding:3px 9px;font-size:11.5px">移除</button>` : ''}
+          </div>`;
+        })
         .join('')
     : '<div class="pick-empty">成员列表只显示本机好友</div>';
+  $('groupMembers').querySelectorAll('button[data-kick]').forEach((btn) => {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      kickMember(gid, btn.dataset.kick);
+    });
+  });
   state.groupPick = new Set();
   renderPickList($('groupAddList'), state.friends.filter((f) => memberIds.indexOf(f.id) < 0), state.groupPick);
   groupSetModal.hidden = false;
+}
+
+async function kickMember(gid, memberId) {
+  const f = state.friends.find((x) => x.id === memberId);
+  const nm = f ? f.nickname || f.username : memberId;
+  if (!confirm(`把「${nm}」移出群聊？`)) return;
+  try {
+    const data = await api('/api/groups/remove', { method: 'POST', body: JSON.stringify({ gid, memberId }) });
+    upsertLocalGroup(data.group);
+    renderGroups();
+    openGroupSettings(gid);
+    toast(`已把「${nm}」移出群聊`);
+  } catch (err) {
+    toast(err.message);
+  }
 }
 
 $('groupSetClose').addEventListener('click', () => (groupSetModal.hidden = true));
