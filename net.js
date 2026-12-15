@@ -1,6 +1,7 @@
-/* 凯特 · 免服务器版数据层
- * 用公共消息通道（MQTT over WSS）+ 本地存储实现：注册、登录、加好友、实时聊天
- * 不依赖任何自建服务器或账号
+/* 凯特 · 无服务器数据层 v2
+ * 实时通道：MQTT over WSS（公共 broker，只做转发，不做存储）
+ * 可靠性：心跳判断在线 + 消息回执 + 发送方本地补发队列
+ * 存储：账号会话、好友、聊天记录都在本机
  */
 (function () {
   'use strict';
@@ -17,8 +18,13 @@
   var LS_FRIENDS = 'kate.friends';
   var LS_REQS = 'kate.reqs';
   var LS_MSGS = 'kate.msgs.';
+  var LS_PENDING = 'kate.pending';
 
-  /* ---------------- 基础工具 ---------------- */
+  var HEARTBEAT_MS = 6000;   // 心跳间隔
+  var ONLINE_WINDOW = 20000; // 20 秒内有心跳算在线
+  var RESEND_MS = 6000;      // 补发检查间隔
+  var MAX_TRIES = 8;
+
   var now = function () { return Date.now(); };
   function randHex(n) {
     var a = new Uint8Array(n);
@@ -105,50 +111,39 @@
     return h;
   }
 
+
   /* ---------------- 状态 ---------------- */
-  var me = null;          // {id, username, nickname, avatarColor}
+  var me = null;
   var mq = null;
   var connecting = null;
   var listeners = {};
-  var onlineMap = {};
-  var seenMsg = {};
+  var beatMap = {};        // userId -> 最后一次心跳时间
   var reqs = { in: [], out: [] };
+  var pending = { msgs: {}, reqs: {} };  // 待补发
+  var timers = { beat: null, sweep: null };
 
-  function emit(ev, data) {
-    var arr = listeners[ev] || [];
-    for (var i = 0; i < arr.length; i++) { try { arr[i](data); } catch (e) {} }
-  }
+  function emit(ev, data) { (listeners[ev] || []).forEach(function (fn) { try { fn(data); } catch (e) {} }); }
   function on(ev, fn) { (listeners[ev] = listeners[ev] || []).push(fn); }
   function topic(p) { return NS + '/' + p; }
+  function connected() { return !!(mq && mq.connected); }
 
-  /* ---------------- 好友 / 消息本地存储 ---------------- */
   function friends() { return lsGet(LS_FRIENDS, []); }
   function saveFriends(list) { lsSet(LS_FRIENDS, list); }
   function hasFriend(id) {
-    var list = friends();
-    for (var i = 0; i < list.length; i++) if (list[i].id === id) return true;
-    return false;
+    return friends().some(function (f) { return f.id === id; });
   }
   function addFriend(user) {
-    if (!user || !user.id || user.id === me.id) return false;
     var list = friends();
-    if (hasFriend(user.id)) return false;
-    list.push({
-      id: user.id,
-      username: user.username || user.id,
-      nickname: user.nickname || user.username || user.id,
-      avatarColor: user.avatarColor || colorOf(user.id)
-    });
+    if (list.some(function (f) { return f.id === user.id; })) return false;
+    list.push({ id: user.id, username: user.username || user.id, nickname: user.nickname || user.id, avatarColor: user.avatarColor || colorOf(user.id), since: now() });
     saveFriends(list);
     return true;
   }
   function removeFriend(id) {
-    var list = friends().filter(function (f) { return f.id !== id; });
-    saveFriends(list);
+    saveFriends(friends().filter(function (f) { return f.id !== id; }));
   }
   function msgsOf(peerId) { return lsGet(LS_MSGS + peerId, []); }
-  function saveMsgs(peerId, list) { lsSet(LS_MSGS + peerId, list.slice(-300)); }
-
+  function saveMsgs(peerId, list) { lsSet(LS_MSGS + peerId, list.slice(-400)); }
   function pushMessage(m) {
     var peerId = m.from === me.id ? m.to : m.from;
     var list = msgsOf(peerId);
@@ -157,54 +152,43 @@
     saveMsgs(peerId, list);
     return true;
   }
+  function isOnline(id) { return !!beatMap[id] && (now() - beatMap[id]) < ONLINE_WINDOW; }
 
-  function friendCard(f) {
-    return {
-      id: f.id,
-      username: f.username,
-      nickname: f.nickname,
-      avatarColor: f.avatarColor,
-      online: !!onlineMap[f.id],
-      unread: 0,
-      lastMessage: null
-    };
-  }
   function decorate(f) {
-    var card = friendCard(f);
+    var card = {
+      id: f.id, username: f.username, nickname: f.nickname, avatarColor: f.avatarColor,
+      online: isOnline(f.id), unread: 0, lastMessage: null
+    };
     var list = msgsOf(f.id);
     var last = list[list.length - 1];
     if (last) card.lastMessage = { text: last.text, ts: last.ts, fromMe: last.from === me.id, read: !!last.read };
     var unread = 0;
-    for (var i = 0; i < list.length; i++) {
-      if (list[i].from === f.id && !list[i].read) unread++;
-    }
+    for (var i = 0; i < list.length; i++) if (list[i].from === f.id && !list[i].read) unread++;
     card.unread = unread;
     return card;
   }
 
-  /* ---------------- MQTT 连接 ---------------- */
+  /* ---------------- 连接 ---------------- */
   function openMqtt() {
-    if (mq && mq.connected) return Promise.resolve(mq);
+    if (connected()) return Promise.resolve(mq);
     if (connecting) return connecting;
     connecting = new Promise(function (resolve, reject) {
-      var idx = 0;
-      var settled = false;
+      var idx = 0, settled = false;
       function attempt() {
         if (settled) return;
-        if (idx >= BROKERS.length) { reject(new Error('聊天通道连接失败，请检查网络后重试')); return; }
+        if (idx >= BROKERS.length) { reject(new Error('网络连不上，请检查网络后重试')); return; }
         var url = BROKERS[idx++];
         var client;
         try {
           client = window.mqtt.connect(url, {
-            clientId: 'kate_' + randHex(7),
+            clientId: 'kate_' + randHex(8),
             clean: true,
-            keepalive: 30,
-            reconnectPeriod: 4000,
-            connectTimeout: 12000,
-            will: { topic: topic('p/' + me.id), payload: '0', qos: 1, retain: true }
+            keepalive: 45,
+            reconnectPeriod: 1500,
+            connectTimeout: 10000,
+            will: me ? { topic: topic('p/' + me.id), payload: '0', qos: 0, retain: false } : undefined
           });
         } catch (e) { setTimeout(attempt, 200); return; }
-
         var done = false;
         client.once('connect', function () {
           done = true; settled = true; mq = client; bind(client);
@@ -215,7 +199,7 @@
         });
         setTimeout(function () {
           if (!done && !settled) { try { client.end(true); } catch (e) {} setTimeout(attempt, 200); }
-        }, 13000);
+        }, 11000);
       }
       attempt();
     });
@@ -225,77 +209,127 @@
 
   function bind(client) {
     client.on('message', function (t, payload) { route(t, payload.toString()); });
-    client.on('close', function () { emit('disconnect'); });
-    client.on('reconnect', function () { emit('connect'); resubscribe(); });
-    client.on('connect', function () { emit('connect'); resubscribe(); });
+    client.on('close', function () { stopHeartbeat(); emit('disconnect'); });
+    client.on('connect', function () {
+      resubscribe();
+      startHeartbeat();
+      emit('connect');
+      emit('presence:list', { userIds: onlineIds() });
+    });
   }
+
+  function onlineIds() { return Object.keys(beatMap).filter(isOnline); }
 
   function resubscribe() {
     if (!mq || !me) return;
-    var base = ['m/' + me.id, 'q/' + me.id + '/#', 'fr/' + me.id + '/#', 'frr/' + me.id + '/#', 'fl/' + me.id + '/#', 'r/' + me.id, 't/' + me.id];
-    var fs = friends().map(function (f) { return 'p/' + f.id; });
-    mq.subscribe(base.concat(fs).map(topic), { qos: 1 });
+    var list = ['m/' + me.id, 'k/' + me.id + '/#', 'fr/' + me.id, 'frr/' + me.id, 'fl/' + me.id, 'r/' + me.id, 't/' + me.id];
+    friends().forEach(function (f) { list.push('p/' + f.id); });
+    mq.subscribe(list.map(topic), { qos: 1 });
   }
 
+  function startHeartbeat() {
+    stopHeartbeat();
+    function beat() {
+      if (!connected() || !me) return;
+      try { mq.publish(topic('p/' + me.id), '1', { qos: 0 }); } catch (e) {}
+    }
+    beat();
+    timers.beat = setInterval(beat, HEARTBEAT_MS);
+    if (!timers.sweep) {
+      timers.sweep = setInterval(function () {
+        var changed = false;
+        var ids = Object.keys(beatMap);
+        for (var k = 0; k < ids.length; k++) {
+          var id = ids[k];
+          var was = beatMap[id] > 0;
+          var on = isOnline(id);
+          if (was && !on) { beatMap[id] = 0; changed = true; emit('presence', { userId: id, online: false }); }
+        }
+        flushPending();
+        if (changed) emit('presence:list', { userIds: onlineIds() });
+      }, 5000);
+    }
+  }
+  function stopHeartbeat() { if (timers.beat) { clearInterval(timers.beat); timers.beat = null; } }
+
+  /* ---------------- 收包 ---------------- */
   function route(t, body) {
     if (!me) return;
-    var idPrefixQ = topic('q/' + me.id + '/');
+    var p = topic('');
     try {
-      if (t === topic('m/' + me.id)) { incomingMsg(JSON.parse(body), false, t); return; }
-      if (t.indexOf(idPrefixQ) === 0) { incomingMsg(JSON.parse(body), true, t); return; }
-      if (t.indexOf(topic('fr/' + me.id + '/')) === 0) { incomingReq(JSON.parse(body), t); return; }
-      if (t.indexOf(topic('frr/' + me.id + '/')) === 0) { incomingResp(JSON.parse(body), t); return; }
-      if (t.indexOf(topic('fl/' + me.id + '/')) === 0) { incomingFriendRecord(JSON.parse(body)); return; }
+      if (t === topic('m/' + me.id)) { incomingMsg(JSON.parse(body)); return; }
+      if (t.indexOf(topic('k/' + me.id + '/')) === 0) { ackMsg(t.slice(topic('k/' + me.id + '/').length)); return; }
+      if (t === topic('fr/' + me.id)) { incomingReq(JSON.parse(body)); return; }
+      if (t === topic('frr/' + me.id)) { incomingResp(JSON.parse(body)); return; }
+      if (t === topic('fl/' + me.id)) { incomingFriendRecord(JSON.parse(body)); return; }
       if (t === topic('r/' + me.id)) { incomingRead(JSON.parse(body)); return; }
       if (t === topic('t/' + me.id)) { incomingTyping(JSON.parse(body)); return; }
-      if (t.indexOf(topic('p/')) === 0) {
-        var userId = t.slice(topic('p/').length);
-        onlineMap[userId] = body === '1';
-        emit('presence', { userId: userId, online: onlineMap[userId] });
+      if (t.indexOf(p + 'p/') === 0) {
+        var uid = t.slice((p + 'p/').length);
+        if (body === '1') {
+          var wasOffline = !isOnline(uid);
+          beatMap[uid] = now();
+          if (wasOffline) {
+            emit('presence', { userId: uid, online: true });
+            flushPending();
+          }
+        } else {
+          beatMap[uid] = 0;
+          emit('presence', { userId: uid, online: false });
+        }
         return;
       }
-    } catch (e) { /* 忽略坏包 */ }
+    } catch (e) { /* 坏包忽略 */ }
   }
 
-  function clearRetained(t) { try { mq.publish(t, '', { qos: 1, retain: true }); } catch (e) {} }
-
-  function incomingMsg(m, isOffline, t) {
-    if (!m || !m.id || !m.from) return;
-    if (isOffline) clearRetained(t);
-    if (m.from === me.id) return;
+  function incomingMsg(m) {
+    if (!m || !m.id || !m.from || m.from === me.id) return;
+    // 回执：告诉对方已收到
+    try { mq.publish(topic('k/' + m.from + '/' + m.id), '1', { qos: 0 }); } catch (e) {}
     var fresh = pushMessage(m);
     if (fresh) {
       emit('message:new', {
         message: m,
         peer: { id: m.from, username: m.from, nickname: m.fromName || m.from, avatarColor: colorOf(m.from) }
       });
+      if (!hasFriend(m.from)) {
+        // 陌生人发来消息：自动建立好友关系，免得对方看不到你
+        addFriend({ id: m.from, username: m.from, nickname: m.fromName || m.from });
+        resubscribe();
+        emit('friend:added', { user: { id: m.from, username: m.from, nickname: m.fromName || m.from, avatarColor: colorOf(m.from) }, online: true });
+      }
     }
   }
 
-  function incomingReq(r, t) {
-    if (!r || !r.from) return;
-    clearRetained(t);
+  function ackMsg(msgId) {
+    if (pending.msgs[msgId]) {
+      delete pending.msgs[msgId];
+      savePending();
+    }
+  }
+
+  function incomingReq(r) {
+    if (!r || !r.from || r.from === me.id) return;
     var list = reqs.in.filter(function (x) { return x.id !== r.id; });
     list.push({ id: r.id, createdAt: r.ts || now(), incoming: true, user: { id: r.from, username: r.from, nickname: r.fromNick || r.from, avatarColor: colorOf(r.from) } });
     reqs.in = list;
     lsSet(LS_REQS, reqs);
     emit('friend:request', { id: r.id, createdAt: r.ts || now(), incoming: true, user: { id: r.from, username: r.from, nickname: r.fromNick || r.from, avatarColor: colorOf(r.from) } });
+    try { mq.publish(topic('k/' + r.from + '/' + r.id), '1', { qos: 0 }); } catch (e) {}
   }
 
-  function incomingResp(r, t) {
-    if (!r || !r.by) return;
-    clearRetained(t);
+  function incomingResp(r) {
+    if (!r || !r.by || !r.by.id) return;
+    if (pending.reqs[r.id]) { delete pending.reqs[r.id]; savePending(); }
+    reqs.out = reqs.out.filter(function (x) { return x.id !== r.id; });
+    lsSet(LS_REQS, reqs);
     if (r.action === 'accept') {
       var added = addFriend(r.by);
-      reqs.out = reqs.out.filter(function (x) { return x.id !== r.id; });
-      lsSet(LS_REQS, reqs);
       if (added) {
         resubscribe();
-        emit('friend:added', { user: { id: r.by.id, username: r.by.id, nickname: r.by.nickname || r.by.id, avatarColor: colorOf(r.by.id) }, online: !!onlineMap[r.by.id] });
+        emit('friend:added', { user: { id: r.by.id, username: r.by.id, nickname: r.by.nickname || r.by.id, avatarColor: colorOf(r.by.id) }, online: isOnline(r.by.id) });
       }
     } else {
-      reqs.out = reqs.out.filter(function (x) { return x.id !== r.id; });
-      lsSet(LS_REQS, reqs);
       emit('friend:rejected', { user: { id: r.by.id, username: r.by.id, nickname: r.by.nickname || r.by.id } });
     }
   }
@@ -306,16 +340,14 @@
     var user = { id: rec.id, username: rec.id, nickname: rec.nick || rec.id, avatarColor: colorOf(rec.id) };
     addFriend(user);
     resubscribe();
-    emit('friend:added', { user: user, online: !!onlineMap[rec.id] });
+    emit('friend:added', { user: user, online: isOnline(rec.id) });
   }
 
   function incomingRead(r) {
     if (!r || !r.by) return;
     var list = msgsOf(r.by);
     var changed = false;
-    for (var i = 0; i < list.length; i++) {
-      if (list[i].from === me.id && !list[i].read) { list[i].read = true; changed = true; }
-    }
+    for (var i = 0; i < list.length; i++) if (list[i].from === me.id && !list[i].read) { list[i].read = true; changed = true; }
     if (changed) saveMsgs(r.by, list);
     emit('messages:read', { by: r.by, peerId: r.by });
   }
@@ -325,91 +357,154 @@
     emit('typing', { from: r.from, typing: !!r.typing });
   }
 
+  /* ---------------- 发送 ---------------- */
+  function savePending() { lsSet(LS_PENDING, pending); }
+
+  function publishMsg(m) {
+    try { mq.publish(topic('m/' + m.to), JSON.stringify(m), { qos: 1 }); } catch (e) {}
+  }
+
+  function sendMessage(to, text, clientId) {
+    if (!me) return Promise.reject(new Error('请先登录'));
+    if (!connected()) return Promise.reject(new Error('正在连接聊天通道，请稍等两秒再发'));
+    var msg = { id: clientId || uuid(), from: me.id, fromName: me.nickname, to: to, text: String(text).slice(0, 2000), ts: now(), read: false };
+    pushMessage(msg);
+    pending.msgs[msg.id] = { kind: 'msg', to: to, tries: 1, at: now(), payload: msg };
+    savePending();
+    publishMsg(msg);
+    return Promise.resolve({ ok: true, message: msg });
+  }
+
+  function flushPending() {
+    if (!connected()) return;
+    var changed = false, id;
+    for (id in pending.msgs) {
+      var it = pending.msgs[id];
+      if (!it) continue;
+      if (it.tries >= MAX_TRIES) { delete pending.msgs[id]; changed = true; continue; }
+      if (now() - it.at < RESEND_MS) continue;
+      if (!isOnline(it.to)) continue;      // 对方不在线就先存着
+      it.tries++; it.at = now();
+      publishMsg(it.payload);
+      changed = true;
+    }
+    for (id in pending.reqs) {
+      var r = pending.reqs[id];
+      if (!r) continue;
+      if (r.tries >= MAX_TRIES) { delete pending.reqs[id]; changed = true; continue; }
+      if (now() - r.at < RESEND_MS) continue;
+      if (!isOnline(r.to)) continue;
+      r.tries++; r.at = now();
+      try { mq.publish(topic('fr/' + r.to), JSON.stringify(r.payload), { qos: 1 }); } catch (e) {}
+      changed = true;
+    }
+    if (changed) savePending();
+  }
+
+  function sendRequest(username) {
+    var target = String(username || '').trim().toLowerCase();
+    if (!me) return Promise.reject(new Error('请先登录'));
+    if (target === me.id) return Promise.reject(new Error('不能加自己为好友'));
+    if (hasFriend(target)) return Promise.reject(new Error('你们已经是好友了'));
+    if (!connected()) return Promise.reject(new Error('正在连接聊天通道，请稍等两秒再试'));
+    var id = uuid();
+    var req = { id: id, from: me.id, fromNick: me.nickname, ts: now() };
+    reqs.out.push({ id: id, createdAt: req.ts, incoming: false, user: { id: target, username: target, nickname: target, avatarColor: colorOf(target) } });
+    lsSet(LS_REQS, reqs);
+    pending.reqs[id] = { kind: 'req', to: target, tries: 1, at: now(), payload: req };
+    savePending();
+    try { mq.publish(topic('fr/' + target), JSON.stringify(req), { qos: 1 }); } catch (e) {}
+    return Promise.resolve({ ok: true, request: { id: id, status: 'pending' }, online: isOnline(target) });
+  }
+
+  function respondRequest(requestId, action) {
+    var item = null;
+    for (var i = 0; i < reqs.in.length; i++) if (reqs.in[i].id === requestId) item = reqs.in[i];
+    if (!item) return Promise.reject(new Error('申请不存在'));
+    reqs.in = reqs.in.filter(function (x) { return x.id !== requestId; });
+    lsSet(LS_REQS, reqs);
+    var accept = action === 'accept';
+    if (accept) addFriend(item.user);
+    var by = { id: me.id, nickname: me.nickname };
+    try {
+      mq.publish(topic('frr/' + item.user.id), JSON.stringify({ id: requestId, action: accept ? 'accept' : 'reject', by: by, ts: now() }), { qos: 1 });
+      if (accept) mq.publish(topic('fl/' + item.user.id), JSON.stringify({ id: me.id, nick: me.nickname, ts: now() }), { qos: 1 });
+    } catch (e) {}
+    if (accept) resubscribe();
+    return Promise.resolve({ ok: true, accepted: accept, friend: accept ? item.user : null });
+  }
+
+  function dropFriend(peerId) {
+    removeFriend(peerId);
+    return { ok: true };
+  }
+
+  function markRead(peerId) {
+    var list = msgsOf(peerId);
+    var changed = false;
+    for (var i = 0; i < list.length; i++) if (list[i].from === peerId && !list[i].read) { list[i].read = true; changed = true; }
+    if (changed) saveMsgs(peerId, list);
+    if (connected()) { try { mq.publish(topic('r/' + peerId), JSON.stringify({ by: me.id, ts: now() }), { qos: 0 }); } catch (e) {} }
+  }
+
+  function sendTyping(peerId, typing) {
+    if (!connected()) return;
+    try { mq.publish(topic('t/' + peerId), JSON.stringify({ from: me.id, typing: !!typing }), { qos: 0 }); } catch (e) {}
+  }
+
   /* ---------------- 注册 / 登录 ---------------- */
-  function fetchProfile(username, timeoutMs) {
-    return new Promise(function (resolve) {
-      var client, done = false;
-      var t = topic('u/' + username);
-      var bi = 0;
-      function dial() {
-        if (done) return;
-        if (bi >= BROKERS.length) { resolve(null); return; }
-        try {
-          client = window.mqtt.connect(BROKERS[bi++], {
-            clientId: 'kateq_' + randHex(6), clean: true, keepalive: 20,
-            reconnectPeriod: 0, connectTimeout: 8000
-          });
-        } catch (e) { setTimeout(dial, 100); return; }
-        client.on('error', function () {
-          if (done) return;
-          try { client.end(true); } catch (e) {}
-          setTimeout(dial, 100);
-        });
-      }
-      dial();
-      function finish(val) {
-        if (done) return; done = true;
-        try { client.end(true); } catch (e) {}
-        resolve(val);
-      }
-      client.on('connect', function () { client.subscribe(t, { qos: 1 }); });
-      client.on('message', function (tt, payload) {
-        if (tt !== t) return;
-        try { finish(JSON.parse(payload.toString())); } catch (e) { finish(null); }
-      });
-      client.on('error', function () { finish(null); });
-      setTimeout(function () { finish(null); }, timeoutMs || 6000);
-    });
-  }
-
-  function publishRetained(t, obj) {
-    return new Promise(function (resolve, reject) {
-      if (mq && mq.connected) {
-        mq.publish(topic(t), JSON.stringify(obj), { qos: 1, retain: true }, function (err) { err ? reject(err) : resolve(); });
-        return;
-      }
-      var c = window.mqtt.connect(BROKERS[0], { clientId: 'katep_' + randHex(6), clean: true, reconnectPeriod: 0, connectTimeout: 10000 });
-      var done = false;
-      c.on('connect', function () {
-        c.publish(topic(t), JSON.stringify(obj), { qos: 1, retain: true }, function (err) {
-          done = true; try { c.end(true); } catch (e) {}
-          err ? reject(err) : resolve();
-        });
-      });
-      c.on('error', function () { if (!done) { try { c.end(true); } catch (e) {} reject(new Error('网络异常，请重试')); } });
-      setTimeout(function () { if (!done) { try { c.end(true); } catch (e) {} reject(new Error('网络超时，请重试')); } }, 12000);
-    });
-  }
-
   function checkName(name) {
     if (!/^[a-zA-Z0-9_]{3,16}$/.test(name)) throw new Error('账号需为 3-16 位字母、数字或下划线');
+  }
+
+  function fetchProfile(username, timeoutMs) {
+    return new Promise(function (resolve) {
+      if (!connected()) { resolve(null); return; }
+      var t = topic('u/' + username);
+      var done = false;
+      function finish(v) { if (done) return; done = true; try { mq.unsubscribe(t); } catch (e) {} resolve(v); }
+      try {
+        mq.subscribe(t, { qos: 1 });
+        var h = function (tt, payload) { if (tt === t) { try { finish(JSON.parse(payload.toString())); } catch (e) { finish(null); } } };
+        mq.on('message', h);
+        setTimeout(function () { mq.removeListener('message', h); finish(null); }, timeoutMs || 2500);
+      } catch (e) { resolve(null); }
+    });
+  }
+
+  function declareProfile(name, rec) {
+    if (!connected()) return;
+    try { mq.publish(topic('u/' + name), JSON.stringify(rec), { qos: 1, retain: true }); } catch (e) {}
   }
 
   async function register(username, password, nickname) {
     var name = String(username || '').trim().toLowerCase();
     checkName(name);
     if (!password || password.length < 6) throw new Error('密码至少 6 位');
-    var exist = await fetchProfile(name);
-    if (exist) throw new Error('这个账号已经有人用了，换一个');
+    var exist = await fetchProfile(name, 2500);
+    if (exist && exist.hash) throw new Error('这个账号已经有人用了，换一个');
     var salt = randHex(8);
-    var rec = {
-      v: 1, salt: salt, hash: derive(password, salt),
-      nick: (nickname || username || name).slice(0, 20), at: now()
-    };
-    await publishRetained('u/' + name, rec);
+    var rec = { v: 1, salt: salt, hash: derive(password, salt), nick: (nickname || username || name).slice(0, 20), at: now() };
+    declareProfile(name, rec);
     me = { id: name, username: name, nickname: rec.nick, avatarColor: colorOf(name) };
-    lsSet(LS_SESSION, { username: name, nick: rec.nick });
+    lsSet(LS_SESSION, { username: name, nick: rec.nick, hash: rec.hash, salt: salt });
     return { token: name, user: me };
   }
 
   async function login(username, password) {
     var name = String(username || '').trim().toLowerCase();
     checkName(name);
-    var rec = await fetchProfile(name);
-    if (!rec) throw new Error('账号不存在，先注册一个');
-    if (derive(password, rec.salt) !== rec.hash) throw new Error('密码不对');
-    me = { id: name, username: name, nickname: rec.nick || name, avatarColor: colorOf(name) };
-    lsSet(LS_SESSION, { username: name, nick: me.nickname });
+    if (!password || password.length < 6) throw new Error('密码至少 6 位');
+    var rec = await fetchProfile(name, 2500);
+    var local = lsGet(LS_SESSION, null);
+    if (rec && rec.hash) {
+      if (derive(password, rec.salt) !== rec.hash) throw new Error('密码不对');
+    } else if (local && local.username === name && local.hash) {
+      if (derive(password, local.salt) !== local.hash) throw new Error('密码不对');
+    }
+    var nick = (rec && rec.nick) || (local && local.username === name ? local.nick : name) || name;
+    me = { id: name, username: name, nickname: nick, avatarColor: colorOf(name) };
+    lsSet(LS_SESSION, { username: name, nick: nick, hash: (rec && rec.hash) || (local && local.hash), salt: (rec && rec.salt) || (local && local.salt) });
     return { token: name, user: me };
   }
 
@@ -422,89 +517,16 @@
     return '';
   }
 
-  function dropFriend(peerId) {
-    removeFriend(peerId);
+  function logout() {
     try {
-      if (mq && mq.connected) {
-        mq.publish(topic('fl/' + me.id + '/' + peerId), '', { qos: 1, retain: true });
+      if (mq) {
+        if (me) mq.publish(topic('p/' + me.id), '0', { qos: 0 });
+        mq.end(true);
       }
     } catch (e) {}
-    return { ok: true };
-  }
-
-  function logout() {
-    try { if (mq) { mq.publish(topic('p/' + me.id), '0', { qos: 1, retain: true }); mq.end(true); } } catch (e) {}
+    stopHeartbeat();
     mq = null; me = null;
     localStorage.removeItem(LS_SESSION);
-  }
-
-  function sendMessage(to, text, clientId) {
-    if (!mq || !mq.connected) return Promise.reject(new Error('还没连上聊天通道，稍等再发'));
-    var msg = { id: clientId || uuid(), from: me.id, fromName: me.nickname, to: to, text: String(text).slice(0, 2000), ts: now(), read: false };
-    pushMessage(msg);
-    return new Promise(function (resolve) {
-      var payload = JSON.stringify(msg);
-      if (!onlineMap[to]) {
-        // 对方不在线：留一条 retained，上线即取；对方收到后会清掉
-        mq.publish(topic('q/' + to + '/' + msg.id), payload, { qos: 1, retain: true });
-      }
-      mq.publish(topic('m/' + to), payload, { qos: 1 });
-      setTimeout(function () { resolve({ ok: true, message: msg }); }, 60);
-    });
-  }
-
-  function sendRequest(username) {
-    var target = String(username || '').trim().toLowerCase();
-    if (target === me.id) return Promise.reject(new Error('不能加自己为好友'));
-    if (hasFriend(target)) return Promise.reject(new Error('你们已经是好友了'));
-    return fetchProfile(target).then(function (rec) {
-      if (!rec) throw new Error('没找到这个账号，检查一下拼写');
-      var id = uuid();
-      var req = { id: id, from: me.id, fromNick: me.nickname, ts: now() };
-      reqs.out.push({ id: id, createdAt: req.ts, incoming: false, user: { id: target, username: target, nickname: rec.nick || target, avatarColor: colorOf(target) } });
-      lsSet(LS_REQS, reqs);
-      return publishRetained('fr/' + target + '/' + id, req).then(function () {
-        return { ok: true, request: { id: id, status: 'pending' } };
-      });
-    });
-  }
-
-  function respondRequest(requestId, action) {
-    var item = null;
-    for (var i = 0; i < reqs.in.length; i++) if (reqs.in[i].id === requestId) item = reqs.in[i];
-    if (!item) return Promise.reject(new Error('申请不存在'));
-    reqs.in = reqs.in.filter(function (x) { return x.id !== requestId; });
-    lsSet(LS_REQS, reqs);
-    var accept = action === 'accept';
-    if (accept) addFriend(item.user);
-    var by = { id: me.id, nickname: me.nickname };
-    return publishRetained('frr/' + item.user.id + '/' + requestId, { id: requestId, action: accept ? 'accept' : 'reject', by: by, ts: now() })
-      .then(function () {
-        if (!accept) return null;
-        // 双方各存一份好友记录，换手机登录后能自动恢复好友名单
-        return publishRetained('fl/' + me.id + '/' + item.user.id, { id: item.user.id, nick: item.user.nickname, ts: now() })
-          .then(function () {
-            return publishRetained('fl/' + item.user.id + '/' + me.id, { id: me.id, nick: me.nickname, ts: now() });
-          });
-      })
-      .then(function () {
-        if (accept) resubscribe();
-        return { ok: true, accepted: accept, friend: accept ? item.user : null };
-      });
-  }
-
-  function markRead(peerId) {
-    if (!mq || !mq.connected) return;
-    var list = msgsOf(peerId);
-    var changed = false;
-    for (var i = 0; i < list.length; i++) if (list[i].from === peerId && !list[i].read) { list[i].read = true; changed = true; }
-    if (changed) saveMsgs(peerId, list);
-    mq.publish(topic('r/' + peerId), JSON.stringify({ by: me.id, ts: now() }), { qos: 1 });
-  }
-
-  function sendTyping(peerId, typing) {
-    if (!mq || !mq.connected) return;
-    mq.publish(topic('t/' + peerId), JSON.stringify({ from: me.id, typing: !!typing }), { qos: 1 });
   }
 
   function bootstrap() {
@@ -518,15 +540,15 @@
     };
   }
 
-  /* ---------------- HTTP 风格路由（给 app.js 用） ---------------- */
+  /* ---------------- HTTP 风格路由 ---------------- */
   async function request(pathname, options) {
     options = options || {};
     var body = {};
     if (options.body) { try { body = JSON.parse(options.body); } catch (e) {} }
     var method = (options.method || 'GET').toUpperCase();
     var qs = '';
-    var qIndex = pathname.indexOf('?');
-    if (qIndex >= 0) { qs = pathname.slice(qIndex + 1); pathname = pathname.slice(0, qIndex); }
+    var qi = pathname.indexOf('?');
+    if (qi >= 0) { qs = pathname.slice(qi + 1); pathname = pathname.slice(0, qi); }
 
     if (pathname === '/api/register') return register(body.username, body.password, body.nickname);
     if (pathname === '/api/login') return login(body.username, body.password);
@@ -538,14 +560,19 @@
       qs.split('&').forEach(function (kv) { var p = kv.split('='); if (p[0] === 'q') q = decodeURIComponent(p[1] || ''); });
       q = q.trim().toLowerCase();
       if (!q) return { users: [] };
-      var rec = await fetchProfile(q);
-      if (!rec) return { users: [] };
+      if (!/^[a-zA-Z0-9_]{3,16}$/.test(q)) return { users: [] };
+      if (q === me.id) return { users: [] };
+      var rec2 = await fetchProfile(q, 2000);
       return {
         users: [{
-          id: q, username: q, nickname: rec.nick || q, avatarColor: colorOf(q),
+          id: q, username: q,
+          nickname: (rec2 && rec2.nick) || q,
+          avatarColor: colorOf(q),
           isFriend: hasFriend(q),
           pendingOut: reqs.out.some(function (r) { return r.user.id === q; }),
-          pendingIn: reqs.in.some(function (r) { return r.user.id === q; })
+          pendingIn: reqs.in.some(function (r) { return r.user.id === q; }),
+          online: isOnline(q),
+          verified: !!(rec2 && rec2.hash)
         }]
       };
     }
@@ -555,13 +582,14 @@
     if (pathname.indexOf('/api/messages/') === 0) {
       var peerId = decodeURIComponent(pathname.slice('/api/messages/'.length));
       var list = msgsOf(peerId);
-      var limit = 60;
-      qs.split('&').forEach(function (kv) { var p = kv.split('='); if (p[0] === 'limit') limit = Number(p[1]) || 60; });
+      var limit = 80;
+      qs.split('&').forEach(function (kv) { var p = kv.split('='); if (p[0] === 'limit') limit = Number(p[1]) || 80; });
       var f = friends().filter(function (x) { return x.id === peerId; })[0] || { id: peerId, username: peerId, nickname: peerId, avatarColor: colorOf(peerId) };
       return {
         messages: list.slice(Math.max(0, list.length - limit)),
         peer: { id: f.id, username: f.username, nickname: f.nickname, avatarColor: f.avatarColor },
-        hasMore: false
+        hasMore: false,
+        online: isOnline(peerId)
       };
     }
     if (pathname === '/api/messages' && method === 'POST') return sendMessage(body.to, body.text, body.clientId);
@@ -569,10 +597,9 @@
     throw new Error('不支持的操作');
   }
 
-  /* ---------------- 类 socket.io 的连接对象 ---------------- */
+  /* ---------------- 连接对象（兼容原来的 socket 用法） ---------------- */
   function connect() {
     var handlers = {};
-    if (!me) { me = null; }
     var api = {
       connected: false,
       on: function (ev, fn) { (handlers[ev] = handlers[ev] || []).push(fn); return api; },
@@ -585,23 +612,19 @@
         if (ev === 'typing') { sendTyping(payload.to, payload.typing); return; }
         if (ev === 'messages:read') { markRead(payload.peerId); return; }
       },
-      disconnect: function () { try { if (mq) mq.end(true); } catch (e) {} mq = null; api.connected = false; }
+      disconnect: function () { try { if (mq) mq.end(true); } catch (e) {} stopHeartbeat(); mq = null; api.connected = false; }
     };
-
     function fire(ev, data) { (handlers[ev] || []).forEach(function (fn) { try { fn(data); } catch (e) {} }); }
-
     ['connect', 'disconnect', 'presence', 'presence:list', 'message:new', 'friend:request', 'friend:added', 'friend:rejected', 'typing', 'messages:read'].forEach(function (ev) {
       on(ev, function (data) { fire(ev, data); });
     });
 
-    openMqtt().then(function (client) {
+    openMqtt().then(function () {
       api.connected = true;
+      startHeartbeat();
       resubscribe();
-      client.publish(topic('p/' + me.id), '1', { qos: 1, retain: true });
-      var ids = Object.keys(onlineMap).filter(function (k) { return onlineMap[k]; });
       fire('connect');
-      fire('presence:list', { userIds: ids });
-      emit('presence:list', { userIds: ids });
+      fire('presence:list', { userIds: onlineIds() });
     }).catch(function (e) {
       api.connected = false;
       if (window.__kateToast) window.__kateToast(e.message);
@@ -610,13 +633,27 @@
     return api;
   }
 
-  /* ---------------- 导出 ---------------- */
+  /* 恢复上次没送达的消息 */
+  (function restorePending() {
+    var p = lsGet(LS_PENDING, null);
+    if (p) { pending = { msgs: p.msgs || {}, reqs: p.reqs || {} }; }
+  })();
+
   window.Net = {
     request: request,
     connect: connect,
     restore: restore,
     logout: logout,
     currentUser: function () { return me; },
-    deferOffline: function () {}
+    isOnline: isOnline,
+    debug: function () {
+      return {
+        me: me && me.id,
+        connected: connected(),
+        online: onlineIds(),
+        pendingMsgs: Object.keys(pending.msgs).length,
+        pendingReqs: Object.keys(pending.reqs).length
+      };
+    }
   };
 })();
