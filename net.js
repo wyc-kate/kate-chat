@@ -19,6 +19,7 @@
   var LS_REQS = 'kate.reqs';
   var LS_MSGS = 'kate.msgs.';
   var LS_PENDING = 'kate.pending';
+  var LS_GROUPS = 'kate.groups';
 
   var HEARTBEAT_MS = 6000;   // 心跳间隔
   var ONLINE_WINDOW = 20000; // 20 秒内有心跳算在线
@@ -137,15 +138,43 @@
     if (list.some(function (f) { return f.id === user.id; })) return false;
     list.push({ id: user.id, username: user.username || user.id, nickname: user.nickname || user.id, avatarColor: user.avatarColor || colorOf(user.id), since: now() });
     saveFriends(list);
+    // 新好友要马上订阅对方心跳，否则界面一直显示离线
+    try { resubscribe(); } catch (e) {}
+    if (connected() && mq) {
+      try { mq.publish(topic('p/' + me.id), '1', { qos: 0 }); } catch (e) {}
+    }
     return true;
   }
   function removeFriend(id) {
     saveFriends(friends().filter(function (f) { return f.id !== id; }));
   }
+  function groups() { return lsGet(LS_GROUPS, []); }
+  function saveGroups(list) { lsSet(LS_GROUPS, list); }
+  function findGroup(gid) {
+    var gs = groups();
+    for (var i = 0; i < gs.length; i++) if (gs[i].id === gid) return gs[i];
+    return null;
+  }
+  function upsertGroup(g) {
+    if (!g || !g.id) return false;
+    var gs = groups();
+    var i = -1;
+    for (var k = 0; k < gs.length; k++) if (gs[k].id === g.id) i = k;
+    if (i < 0) { gs.push(g); saveGroups(gs); return true; }
+    gs[i] = Object.assign(gs[i], g);
+    saveGroups(gs);
+    return false;
+  }
+  function isGroupPeer(id) { return String(id || '').indexOf('g:') === 0; }
+  function peerOf(m) {
+    if (isGroupPeer(m.to)) return m.to;
+    return m.from === me.id ? m.to : m.from;
+  }
+
   function msgsOf(peerId) { return lsGet(LS_MSGS + peerId, []); }
   function saveMsgs(peerId, list) { lsSet(LS_MSGS + peerId, list.slice(-400)); }
   function pushMessage(m) {
-    var peerId = m.from === me.id ? m.to : m.from;
+    var peerId = peerOf(m);
     var list = msgsOf(peerId);
     for (var i = 0; i < list.length; i++) if (list[i].id === m.id) return false;
     list.push(m);
@@ -209,7 +238,15 @@
 
   function bind(client) {
     client.on('message', function (t, payload) { route(t, payload.toString()); });
-    client.on('close', function () { stopHeartbeat(); emit('disconnect'); });
+    client.on('close', function () {
+      stopHeartbeat();
+      emit('disconnect');
+      clearTimeout(timers.revive);
+      if (window.__kateClosed) return;
+      timers.revive = setTimeout(function () {
+        if (!connected() && me) openMqtt().catch(function () {});
+      }, 5000);
+    });
     client.on('connect', function () {
       resubscribe();
       startHeartbeat();
@@ -222,8 +259,9 @@
 
   function resubscribe() {
     if (!mq || !me) return;
-    var list = ['m/' + me.id, 'k/' + me.id + '/#', 'fr/' + me.id, 'frr/' + me.id, 'fl/' + me.id, 'r/' + me.id, 't/' + me.id];
+    var list = ['m/' + me.id, 'k/' + me.id + '/#', 'fr/' + me.id, 'frr/' + me.id, 'fl/' + me.id, 'r/' + me.id, 't/' + me.id, 'gi/' + me.id, 'gu/' + me.id];
     friends().forEach(function (f) { list.push('p/' + f.id); });
+    groups().forEach(function (g) { list.push('g/' + g.id); });
     mq.subscribe(list.map(topic), { qos: 1 });
   }
 
@@ -262,6 +300,9 @@
       if (t === topic('fr/' + me.id)) { incomingReq(JSON.parse(body)); return; }
       if (t === topic('frr/' + me.id)) { incomingResp(JSON.parse(body)); return; }
       if (t === topic('fl/' + me.id)) { incomingFriendRecord(JSON.parse(body)); return; }
+      if (t === topic('gi/' + me.id)) { incomingGroupInvite(JSON.parse(body)); return; }
+      if (t === topic('gu/' + me.id)) { incomingGroupUpdate(JSON.parse(body)); return; }
+      if (t.indexOf(p + 'g/') === 0) { incomingGroupMsg(t.slice((p + 'g/').length), JSON.parse(body)); return; }
       if (t === topic('r/' + me.id)) { incomingRead(JSON.parse(body)); return; }
       if (t === topic('t/' + me.id)) { incomingTyping(JSON.parse(body)); return; }
       if (t.indexOf(p + 'p/') === 0) {
@@ -306,6 +347,39 @@
       delete pending.msgs[msgId];
       savePending();
     }
+  }
+
+  function incomingGroupMsg(gid, m) {
+    if (!m || !m.id || m.from === me.id) return;
+    if (!findGroup(gid)) return;
+    try { mq.publish(topic('k/' + m.from + '/' + m.id), '1', { qos: 0 }); } catch (e) {}
+    var msg = Object.assign({}, m, { to: 'g:' + gid });
+    var fresh = pushMessage(msg);
+    if (fresh) {
+      emit('message:new', {
+        message: msg,
+        peer: { id: 'g:' + gid, group: true, gid: gid }
+      });
+    }
+  }
+
+  function incomingGroupInvite(g) {
+    if (!g || !g.id || !g.name) return;
+    var existed = findGroup(g.id);
+    upsertGroup({ id: g.id, name: g.name, owner: g.owner, members: g.members || [], color: g.color, joinedAt: now() });
+    resubscribe();
+    if (g.invId && g.owner) {
+      try { mq.publish(topic('k/' + g.owner + '/' + g.invId), '1', { qos: 0 }); } catch (e) {}
+    }
+    if (!existed) emit('group:added', { group: findGroup(g.id) });
+  }
+
+  function incomingGroupUpdate(g) {
+    if (!g || !g.id) return;
+    var cur = findGroup(g.id);
+    if (!cur) return;
+    upsertGroup(g);
+    emit('group:updated', { group: findGroup(g.id) });
   }
 
   function incomingReq(r) {
@@ -361,18 +435,40 @@
   function savePending() { lsSet(LS_PENDING, pending); }
 
   function publishMsg(m) {
-    try { mq.publish(topic('m/' + m.to), JSON.stringify(m), { qos: 1 }); } catch (e) {}
+    try {
+      var target = isGroupPeer(m.to) ? topic('g/' + String(m.to).slice(2)) : topic('m/' + m.to);
+      mq.publish(target, JSON.stringify(m), { qos: 1 });
+    } catch (e) {}
   }
 
-  function sendMessage(to, text, clientId) {
+  function sendMessage(to, text, clientId, extra) {
     if (!me) return Promise.reject(new Error('请先登录'));
-    if (!connected()) return Promise.reject(new Error('正在连接聊天通道，请稍等两秒再发'));
-    var msg = { id: clientId || uuid(), from: me.id, fromName: me.nickname, to: to, text: String(text).slice(0, 2000), ts: now(), read: false };
+    var msg = { id: clientId || uuid(), from: me.id, fromName: me.nickname, to: to, text: String(text || '').slice(0, 2000), ts: now(), read: false };
+    if (extra && extra.type) {
+      msg.type = extra.type;
+      if (extra.dataUrl) msg.dataUrl = extra.dataUrl;
+      if (extra.w) msg.w = extra.w;
+      if (extra.h) msg.h = extra.h;
+      if (extra.emoji) msg.emoji = extra.emoji;
+    }
     pushMessage(msg);
     pending.msgs[msg.id] = { kind: 'msg', to: to, tries: 1, at: now(), payload: msg };
     savePending();
+    if (!connected()) return Promise.resolve({ ok: true, queued: true });
     publishMsg(msg);
     return Promise.resolve({ ok: true, message: msg });
+  }
+
+  function queueGroupInvites(g, targets) {
+    (targets || []).forEach(function (uid) {
+      var id = 'gi_' + g.id + '_' + uid;
+      pending.reqs[id] = {
+        kind: 'gi', to: uid, tries: 0, at: 0,
+        payload: { id: g.id, name: g.name, owner: g.owner, members: g.members, color: g.color, invId: id }
+      };
+    });
+    savePending();
+    flushPending();
   }
 
   function flushPending() {
@@ -383,7 +479,7 @@
       if (!it) continue;
       if (it.tries >= MAX_TRIES) { delete pending.msgs[id]; changed = true; continue; }
       if (now() - it.at < RESEND_MS) continue;
-      if (!isOnline(it.to)) continue;      // 对方不在线就先存着
+      if (!isGroupPeer(it.to) && !isOnline(it.to)) continue;   // 对方不在线就先存着
       it.tries++; it.at = now();
       publishMsg(it.payload);
       changed = true;
@@ -392,10 +488,12 @@
       var r = pending.reqs[id];
       if (!r) continue;
       if (r.tries >= MAX_TRIES) { delete pending.reqs[id]; changed = true; continue; }
-      if (now() - r.at < RESEND_MS) continue;
-      if (!isOnline(r.to)) continue;
+      if (r.at && now() - r.at < RESEND_MS) continue;
+      // fr/ 与 gi/ 是每人固定订阅的通道，不需要对方先成为好友或已在线
+      if (r.kind !== 'gi' && r.kind !== 'req' && !isOnline(r.to)) continue;
       r.tries++; r.at = now();
-      try { mq.publish(topic('fr/' + r.to), JSON.stringify(r.payload), { qos: 1 }); } catch (e) {}
+      var t = r.kind === 'gi' ? 'gi/' + r.to : 'fr/' + r.to;
+      try { mq.publish(topic(t), JSON.stringify(r.payload), { qos: 1 }); } catch (e) {}
       changed = true;
     }
     if (changed) savePending();
@@ -406,14 +504,16 @@
     if (!me) return Promise.reject(new Error('请先登录'));
     if (target === me.id) return Promise.reject(new Error('不能加自己为好友'));
     if (hasFriend(target)) return Promise.reject(new Error('你们已经是好友了'));
-    if (!connected()) return Promise.reject(new Error('正在连接聊天通道，请稍等两秒再试'));
     var id = uuid();
     var req = { id: id, from: me.id, fromNick: me.nickname, ts: now() };
     reqs.out.push({ id: id, createdAt: req.ts, incoming: false, user: { id: target, username: target, nickname: target, avatarColor: colorOf(target) } });
     lsSet(LS_REQS, reqs);
-    pending.reqs[id] = { kind: 'req', to: target, tries: 1, at: now(), payload: req };
+    pending.reqs[id] = { kind: 'req', to: target, tries: 0, at: 0, payload: req };
     savePending();
-    try { mq.publish(topic('fr/' + target), JSON.stringify(req), { qos: 1 }); } catch (e) {}
+    if (connected()) {
+      try { mq.publish(topic('fr/' + target), JSON.stringify(req), { qos: 1 }); } catch (e) {}
+      pending.reqs[id].tries = 1; pending.reqs[id].at = now(); savePending();
+    }
     return Promise.resolve({ ok: true, request: { id: id, status: 'pending' }, online: isOnline(target) });
   }
 
@@ -432,6 +532,62 @@
     } catch (e) {}
     if (accept) resubscribe();
     return Promise.resolve({ ok: true, accepted: accept, friend: accept ? item.user : null });
+  }
+
+  function createGroup(name, members) {
+    if (!me) return Promise.reject(new Error('请先登录'));
+    var nm = String(name || '').trim().slice(0, 20);
+    if (!nm) return Promise.reject(new Error('给群聊起个名字'));
+    var mem = (members || []).filter(function (x) { return x && x !== me.id; });
+    if (!mem.length) return Promise.reject(new Error('至少选一位好友'));
+    var gid = randHex(6);
+    var g = { id: gid, name: nm, owner: me.id, members: [me.id].concat(mem), color: colorOf(nm), createdAt: now() };
+    upsertGroup(g);
+    queueGroupInvites(g, mem);
+    resubscribe();
+    return Promise.resolve({ ok: true, group: g });
+  }
+
+  function renameGroup(gid, name) {
+    var g = findGroup(gid);
+    if (!g) return Promise.reject(new Error('群聊不存在'));
+    g.name = String(name || '').trim().slice(0, 20) || g.name;
+    upsertGroup(g);
+    broadcastGroup(g);
+    return Promise.resolve({ ok: true, group: g });
+  }
+
+  function inviteToGroup(gid, members) {
+    var g = findGroup(gid);
+    if (!g) return Promise.reject(new Error('群聊不存在'));
+    var add = (members || []).filter(function (x) { return x && g.members.indexOf(x) < 0; });
+    if (!add.length) return Promise.reject(new Error('这些人已经在群里了'));
+    g.members = g.members.concat(add);
+    upsertGroup(g);
+    queueGroupInvites(g, add);
+    broadcastGroup(g);
+    return Promise.resolve({ ok: true, group: g });
+  }
+
+  function broadcastGroup(g) {
+    if (!connected()) return;
+    g.members.forEach(function (uid) {
+      if (uid === me.id) return;
+      try { mq.publish(topic('gu/' + uid), JSON.stringify(g), { qos: 1 }); } catch (e) {}
+    });
+  }
+
+  function leaveGroup(gid) {
+    var g = findGroup(gid);
+    if (!g) return Promise.reject(new Error('群聊不存在'));
+    g.members = g.members.filter(function (x) { return x !== me.id; });
+    saveGroups(groups().filter(function (x) { return x.id !== gid; }));
+    if (connected()) {
+      g.members.forEach(function (uid) {
+        try { mq.publish(topic('gu/' + uid), JSON.stringify({ id: gid, members: g.members, name: g.name, left: me.id }), { qos: 1 }); } catch (e) {}
+      });
+    }
+    return Promise.resolve({ ok: true });
   }
 
   function dropFriend(peerId) {
@@ -492,6 +648,7 @@
   }
 
   async function login(username, password) {
+    window.__kateClosed = false;
     var name = String(username || '').trim().toLowerCase();
     checkName(name);
     if (!password || password.length < 6) throw new Error('密码至少 6 位');
@@ -509,6 +666,7 @@
   }
 
   function restore() {
+    window.__kateClosed = false;
     var s = lsGet(LS_SESSION, null);
     if (s && s.username) {
       me = { id: s.username, username: s.username, nickname: s.nick || s.username, avatarColor: colorOf(s.username) };
@@ -534,6 +692,17 @@
     fs.sort(function (a, b) { return (b.lastMessage ? b.lastMessage.ts : 0) - (a.lastMessage ? a.lastMessage.ts : 0); });
     return {
       user: me,
+      groups: groups().map(function (g) {
+        var last = msgsOf('g:' + g.id).slice(-1)[0];
+        var unread = 0;
+        var list = msgsOf('g:' + g.id);
+        for (var i = 0; i < list.length; i++) if (list[i].from !== me.id && !list[i].read) unread++;
+        return {
+          id: g.id, name: g.name, owner: g.owner, members: g.members, color: g.color,
+          group: true, unread: unread,
+          lastMessage: last ? { text: last.text, ts: last.ts, fromMe: last.from === me.id, fromName: last.fromName, read: !!last.read } : null
+        };
+      }),
       friends: fs,
       requests: reqs.in.map(function (r) { return { id: r.id, createdAt: r.createdAt, incoming: true, user: r.user }; })
         .concat(reqs.out.map(function (r) { return { id: r.id, createdAt: r.createdAt, incoming: false, user: r.user }; }))
@@ -579,12 +748,22 @@
     if (pathname === '/api/friends/request') return sendRequest(body.username || body.userId);
     if (pathname === '/api/friends/respond') return respondRequest(body.requestId, body.action);
     if (pathname === '/api/friends/remove') return dropFriend(body.friendId);
+    if (pathname === '/api/groups') return { groups: groups() };
+    if (pathname === '/api/groups/create') return createGroup(body.name, body.members);
+    if (pathname === '/api/groups/rename') return renameGroup(body.gid, body.name);
+    if (pathname === '/api/groups/invite') return inviteToGroup(body.gid, body.members);
+    if (pathname === '/api/groups/leave') return leaveGroup(body.gid);
     if (pathname.indexOf('/api/messages/') === 0) {
       var peerId = decodeURIComponent(pathname.slice('/api/messages/'.length));
       var list = msgsOf(peerId);
       var limit = 80;
       qs.split('&').forEach(function (kv) { var p = kv.split('='); if (p[0] === 'limit') limit = Number(p[1]) || 80; });
-      var f = friends().filter(function (x) { return x.id === peerId; })[0] || { id: peerId, username: peerId, nickname: peerId, avatarColor: colorOf(peerId) };
+      var f = friends().filter(function (x) { return x.id === peerId; })[0];
+      if (!f && isGroupPeer(peerId)) {
+        var g2 = findGroup(peerId.slice(2));
+        f = g2 ? { id: peerId, username: g2.name, nickname: g2.name, avatarColor: g2.color || colorOf(g2.name) } : null;
+      }
+      if (!f) f = { id: peerId, username: peerId, nickname: peerId, avatarColor: colorOf(peerId) };
       return {
         messages: list.slice(Math.max(0, list.length - limit)),
         peer: { id: f.id, username: f.username, nickname: f.nickname, avatarColor: f.avatarColor },
@@ -592,7 +771,9 @@
         online: isOnline(peerId)
       };
     }
-    if (pathname === '/api/messages' && method === 'POST') return sendMessage(body.to, body.text, body.clientId);
+    if (pathname === '/api/messages' && method === 'POST') {
+      return sendMessage(body.to, body.text, body.clientId, body.extra || null);
+    }
     if (pathname === '/api/lan') return { port: 0, publicUrl: null, local: '', urls: [] };
     throw new Error('不支持的操作');
   }
@@ -605,31 +786,49 @@
       on: function (ev, fn) { (handlers[ev] = handlers[ev] || []).push(fn); return api; },
       emit: function (ev, payload, ack) {
         if (ev === 'message:send') {
-          sendMessage(payload.to, payload.text, payload.clientId).then(function (r) { ack && ack(r); })
+          sendMessage(payload.to, payload.text, payload.clientId, payload).then(function (r) { ack && ack(r); })
             .catch(function (e) { ack && ack({ error: e.message }); });
           return;
         }
         if (ev === 'typing') { sendTyping(payload.to, payload.typing); return; }
         if (ev === 'messages:read') { markRead(payload.peerId); return; }
       },
-      disconnect: function () { try { if (mq) mq.end(true); } catch (e) {} stopHeartbeat(); mq = null; api.connected = false; }
+      disconnect: function () {
+        window.__kateClosed = true;
+        clearTimeout(retryTimer);
+        clearTimeout(timers.revive);
+        try { if (mq) mq.end(true); } catch (e) {}
+        stopHeartbeat();
+        mq = null;
+      }
     };
     function fire(ev, data) { (handlers[ev] || []).forEach(function (fn) { try { fn(data); } catch (e) {} }); }
-    ['connect', 'disconnect', 'presence', 'presence:list', 'message:new', 'friend:request', 'friend:added', 'friend:rejected', 'typing', 'messages:read'].forEach(function (ev) {
+    ['connect', 'disconnect', 'presence', 'presence:list', 'message:new', 'friend:request', 'friend:added', 'friend:rejected', 'typing', 'messages:read', 'group:added', 'group:updated'].forEach(function (ev) {
       on(ev, function (data) { fire(ev, data); });
     });
 
-    openMqtt().then(function () {
-      api.connected = true;
-      startHeartbeat();
-      resubscribe();
-      fire('connect');
-      fire('presence:list', { userIds: onlineIds() });
-    }).catch(function (e) {
-      api.connected = false;
-      if (window.__kateToast) window.__kateToast(e.message);
-    });
+    var retryTimer = null;
+    function start() {
+      openMqtt().then(function () {
+        startHeartbeat();
+        resubscribe();
+        fire('connect');
+        fire('presence:list', { userIds: onlineIds() });
+      }).catch(function () {
+        if (window.__kateToast) window.__kateToast('聊天通道连不上，正在后台重试…');
+        clearTimeout(retryTimer);
+        retryTimer = setTimeout(function () { if (!connected() && me) start(); }, 4000);
+      });
+    }
+    start();
 
+    try {
+      Object.defineProperty(api, 'connected', {
+        get: function () { return connected(); },
+        set: function () {},
+        configurable: true
+      });
+    } catch (e) {}
     return api;
   }
 
@@ -652,7 +851,8 @@
         connected: connected(),
         online: onlineIds(),
         pendingMsgs: Object.keys(pending.msgs).length,
-        pendingReqs: Object.keys(pending.reqs).length
+        pendingReqs: Object.keys(pending.reqs).length,
+        groups: groups().map(function (g) { return g.id + ':' + g.name + '(' + g.members.length + ')'; })
       };
     }
   };
