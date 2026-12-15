@@ -16,6 +16,7 @@ const state = {
   typingFrom: null,
   socket: null,
   searchTimer: null,
+  reconnectHint: null,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -254,10 +255,15 @@ function connectSocket() {
   state.socket = socket;
 
   socket.on('connect', () => {
+    clearTimeout(state.reconnectHint);
     els.meSub.textContent = `@${state.me.username} · 已连接`;
   });
   socket.on('disconnect', () => {
-    els.meSub.textContent = `@${state.me.username} · 连接中断，正在重连`;
+    // 公共通道偶尔抖一下，3 秒内没连回来才提示
+    clearTimeout(state.reconnectHint);
+    state.reconnectHint = setTimeout(() => {
+      if (!state.socket.connected) els.meSub.textContent = `@${state.me.username} · 正在重新连接…`;
+    }, 3000);
   });
   socket.on('connect_error', () => {
     els.meSub.textContent = `@${state.me.username} · 连接失败，正在重试`;
